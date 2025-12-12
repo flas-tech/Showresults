@@ -1,8 +1,8 @@
 {
-  "name": "horseshowing-placings-points",
+  "name": "horseshowing-placings-points-live-log",
   "type": "module",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "scripts": {
     "start": "node server.js"
   },

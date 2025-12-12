@@ -11,7 +11,74 @@ app.use(express.json());
 
 const BASE = "https://www.horseshowing.com";
 
-// --- small in-memory cache (reduce load) ---
+// --------------------
+// Job + SSE log system
+// --------------------
+const jobs = new Map(); // jobId -> { status, logs[], result?, clients:Set(res) }
+
+function newJob() {
+  const jobId = cryptoRandomId();
+  jobs.set(jobId, { status: "queued", logs: [], result: null, clients: new Set() });
+  return jobId;
+}
+
+function log(jobId, msg) {
+  const job = jobs.get(jobId);
+  if (!job) return;
+  const line = `[${new Date().toISOString()}] ${msg}`;
+  job.logs.push(line);
+
+  // Push to SSE clients
+  for (const res of job.clients) {
+    res.write(`event: log\ndata: ${jsonEscape(line)}\n\n`);
+  }
+}
+
+function setStatus(jobId, status) {
+  const job = jobs.get(jobId);
+  if (!job) return;
+  job.status = status;
+  for (const res of job.clients) {
+    res.write(`event: status\ndata: ${jsonEscape(status)}\n\n`);
+  }
+}
+
+function setResult(jobId, result) {
+  const job = jobs.get(jobId);
+  if (!job) return;
+  job.result = result;
+  setStatus(jobId, "done");
+  for (const res of job.clients) {
+    res.write(`event: done\ndata: ${jsonEscape("done")}\n\n`);
+  }
+}
+
+function failJob(jobId, errMsg) {
+  const job = jobs.get(jobId);
+  if (!job) return;
+  job.result = { error: errMsg };
+  setStatus(jobId, "error");
+  log(jobId, `ERROR: ${errMsg}`);
+  for (const res of job.clients) {
+    res.write(`event: done\ndata: ${jsonEscape("error")}\n\n`);
+  }
+}
+
+function jsonEscape(v) {
+  // Ensure SSE data is a single JSON string
+  return JSON.stringify(String(v));
+}
+
+function cryptoRandomId() {
+  // Node >=16: use built-in crypto for random bytes
+  // Keep it small and URL-safe
+  const { randomBytes } = await import("crypto");
+  return randomBytes(10).toString("hex");
+}
+
+// --------------------
+// Small in-memory cache
+// --------------------
 const cache = new Map(); // url -> { ts, data }
 const CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -37,10 +104,14 @@ function absolutize(href) {
   return BASE + "/" + href;
 }
 
-async function fetchHtml(url) {
+async function fetchHtml(url, jobId) {
   const cached = cacheGet(url);
-  if (cached) return cached;
+  if (cached) {
+    log(jobId, `Cache hit: HTML ${url}`);
+    return cached;
+  }
 
+  log(jobId, `Fetching HTML: ${url}`);
   const resp = await axios.get(url, {
     timeout: 25000,
     headers: { "User-Agent": "BarnPilotScraper/1.0 (contact: you@example.com)" },
@@ -48,13 +119,18 @@ async function fetchHtml(url) {
   });
 
   cacheSet(url, resp.data);
+  log(jobId, `Fetched HTML (${resp.status}): ${url}`);
   return resp.data;
 }
 
-async function fetchPdfText(url) {
+async function fetchPdfText(url, jobId) {
   const cached = cacheGet(url);
-  if (cached) return cached;
+  if (cached) {
+    log(jobId, `Cache hit: PDF text ${url}`);
+    return cached;
+  }
 
+  log(jobId, `Downloading PDF: ${url}`);
   const resp = await axios.get(url, {
     timeout: 30000,
     responseType: "arraybuffer",
@@ -62,13 +138,18 @@ async function fetchPdfText(url) {
     validateStatus: (s) => s >= 200 && s < 400,
   });
 
+  log(jobId, `Parsing PDF text...`);
   const data = await pdf(Buffer.from(resp.data));
   const text = data.text || "";
   cacheSet(url, text);
+
+  log(jobId, `Parsed PDF text (${text.length.toLocaleString()} chars)`);
   return text;
 }
 
-// Common points scale (adjust per your rules)
+// --------------------
+// Parsing helpers
+// --------------------
 const DEFAULT_POINTS = {
   "1st": 10,
   "2nd": 6,
@@ -90,10 +171,6 @@ function isNumberLike(t) {
   return /^\d+(\.\d+)?$/.test(t);
 }
 
-/**
- * Parses a single placing row from “USEF Class Results” style PDFs.
- * This is heuristic and may need tuning per PDF layout.
- */
 function parsePlacingLine(line) {
   const tokens = normalizeSpace(line).split(" ");
   if (tokens.length < 10) return null;
@@ -104,7 +181,6 @@ function parsePlacingLine(line) {
   if (!/^\d+(st|nd|rd|th)$/.test(place)) return null;
   if (!/^\d+$/.test(entry)) return null;
 
-  // Parse from right to left: money, score, riderNo, riderId+name, ownerId+name, remaining horse name
   let i = tokens.length - 1;
 
   const money = isNumberLike(tokens[i]) ? tokens[i--] : null;
@@ -122,7 +198,8 @@ function parsePlacingLine(line) {
     i--;
   }
   if (i < 0) return null;
-  const riderId = tokens[i--];
+  i--; // riderId
+
   const riderName = normalizeSpace(riderNameTokens.join(" "));
   if (!riderName) return null;
 
@@ -132,7 +209,8 @@ function parsePlacingLine(line) {
     i--;
   }
   if (i < 0) return null;
-  const ownerId = tokens[i--];
+  i--; // ownerId
+
   const ownerName = normalizeSpace(ownerNameTokens.join(" "));
   if (!ownerName) return null;
 
@@ -140,35 +218,25 @@ function parsePlacingLine(line) {
   const horseName = normalizeSpace(horseTokens.join(" "));
   if (!horseName) return null;
 
-  return {
-    place,
-    entry,
-    horseName,
-    ownerName,
-    riderName,
-    score: Number(score),
-    money: Number(money),
-    // IDs are parsed but not returned (keep payload clean)
-    _ownerId: ownerId,
-    _riderId: riderId,
-    _riderNo: riderNo,
-  };
+  return { place, entry, horseName, ownerName, riderName, score: Number(score), money: Number(money) };
 }
 
 function computePoints(place, pointsMap = DEFAULT_POINTS) {
   return pointsMap[place] ?? 0;
 }
 
-function extractPlacingsFromPdfText(pdfText) {
+function extractPlacingsFromPdfText(pdfText, jobId) {
   const lines = String(pdfText)
     .split("\n")
     .map((l) => normalizeSpace(l))
     .filter(Boolean);
 
+  let candidateLines = 0;
   const placings = [];
+
   for (const line of lines) {
     if (!/^\d+(st|nd|rd|th)\s+\d+\s+/.test(line)) continue;
-
+    candidateLines++;
     const parsed = parsePlacingLine(line);
     if (parsed) {
       placings.push({
@@ -182,12 +250,14 @@ function extractPlacingsFromPdfText(pdfText) {
       });
     }
   }
+
+  log(jobId, `Candidate placing lines: ${candidateLines}, parsed rows: ${placings.length}`);
   return placings;
 }
 
-async function scrapeShowResultPdfs(showId) {
+async function scrapeShowResultPdfs(showId, jobId) {
   const showUrl = `${BASE}/show.php?show=${showId}`;
-  const html = await fetchHtml(showUrl);
+  const html = await fetchHtml(showUrl, jobId);
   const $ = cheerio.load(html);
 
   const links = [];
@@ -200,54 +270,125 @@ async function scrapeShowResultPdfs(showId) {
     links.push({ text, url });
   });
 
-  // Filter likely results PDFs (tune keywords as needed)
+  log(jobId, `Total links found on show page: ${links.length}`);
+
   const pdfs = links.filter(
     (l) =>
       /\.pdf(\?|$)/i.test(l.url) &&
       /(results|class results|placings|placing|composite|usef)/i.test(l.text)
   );
 
-  // De-dupe by URL
   const seen = new Set();
-  return pdfs.filter((p) => (seen.has(p.url) ? false : (seen.add(p.url), true)));
+  const deduped = pdfs.filter((p) => (seen.has(p.url) ? false : (seen.add(p.url), true)));
+
+  log(jobId, `Result-like PDFs found: ${deduped.length}`);
+  return deduped;
 }
 
-// GET /api/show/:showId/placings
-app.get("/api/show/:showId/placings", async (req, res) => {
+// --------------------
+// API
+// --------------------
+
+// Create job: POST { showId }
+app.post("/api/jobs", async (req, res) => {
   try {
-    const { showId } = req.params;
-    if (!/^\d+$/.test(showId)) throw new Error("showId must be numeric");
-
-    const pdfLinks = await scrapeShowResultPdfs(showId);
-
-    const results = [];
-    for (const pdfLink of pdfLinks) {
-      const text = await fetchPdfText(pdfLink.url);
-      const placings = extractPlacingsFromPdfText(text);
-
-      if (placings.length) {
-        results.push({
-          title: pdfLink.text,
-          pdfUrl: pdfLink.url,
-          placings,
-        });
-      }
+    const showId = String(req.body?.showId ?? "").trim();
+    if (!/^\d+$/.test(showId)) {
+      res.status(400).json({ error: "showId must be numeric" });
+      return;
     }
 
-    res.json({
-      showId,
-      showUrl: `${BASE}/show.php?show=${showId}`,
-      resultFilesFound: pdfLinks.length,
-      resultFilesParsed: results.length,
-      results,
-      pointsRule:
-        "Points are computed from placings using default 10/6/4/2/1/0.5 mapping (1st–6th). Adjust DEFAULT_POINTS in server.js per your rules.",
-      legalNote:
-        "This only targets publicly accessible pages/files and includes light caching. Respect the site’s terms and avoid heavy request rates.",
-    });
-  } catch (e) {
-    res.status(400).json({ error: e.message || String(e) });
+    const jobId = await (async () => {
+      // create jobId with crypto
+      const { randomBytes } = await import("crypto");
+      const id = randomBytes(10).toString("hex");
+      jobs.set(id, { status: "queued", logs: [], result: null, clients: new Set() });
+      return id;
+    })();
+
+    res.json({ jobId });
+
+    // Run async (but in-process)
+    (async () => {
+      try {
+        setStatus(jobId, "running");
+        log(jobId, `Job started for showId=${showId}`);
+
+        const pdfLinks = await scrapeShowResultPdfs(showId, jobId);
+
+        const results = [];
+        for (let idx = 0; idx < pdfLinks.length; idx++) {
+          const pdfLink = pdfLinks[idx];
+          log(jobId, `Processing PDF ${idx + 1}/${pdfLinks.length}: ${pdfLink.text || pdfLink.url}`);
+
+          const text = await fetchPdfText(pdfLink.url, jobId);
+          const placings = extractPlacingsFromPdfText(text, jobId);
+
+          if (placings.length) {
+            results.push({ title: pdfLink.text, pdfUrl: pdfLink.url, placings });
+            log(jobId, `✅ Parsed ${placings.length} rows from this PDF`);
+          } else {
+            log(jobId, `⚠️ No rows parsed from this PDF (format may differ)`);
+          }
+        }
+
+        setResult(jobId, {
+          showId,
+          showUrl: `${BASE}/show.php?show=${showId}`,
+          resultFilesFound: pdfLinks.length,
+          resultFilesParsed: results.length,
+          results,
+          pointsRule:
+            "Points are computed from placings using default 10/6/4/2/1/0.5 mapping (1st–6th). Adjust DEFAULT_POINTS in server.js per your rules.",
+        });
+
+        log(jobId, `Job complete.`);
+      } catch (err) {
+        failJob(jobId, err?.message || String(err));
+      }
+    })();
+  } catch (err) {
+    res.status(500).json({ error: err?.message || String(err) });
   }
+});
+
+// SSE stream: GET /api/jobs/:jobId/events
+app.get("/api/jobs/:jobId/events", (req, res) => {
+  const { jobId } = req.params;
+  const job = jobs.get(jobId);
+  if (!job) {
+    res.status(404).end();
+    return;
+  }
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders?.();
+
+  // Register
+  job.clients.add(res);
+
+  // Send existing logs immediately
+  res.write(`event: status\ndata: ${jsonEscape(job.status)}\n\n`);
+  for (const line of job.logs) {
+    res.write(`event: log\ndata: ${jsonEscape(line)}\n\n`);
+  }
+
+  // Clean up on close
+  req.on("close", () => {
+    job.clients.delete(res);
+  });
+});
+
+// Result: GET /api/jobs/:jobId
+app.get("/api/jobs/:jobId", (req, res) => {
+  const job = jobs.get(req.params.jobId);
+  if (!job) {
+    res.status(404).json({ error: "job not found" });
+    return;
+  }
+  res.json({ jobId: req.params.jobId, status: job.status, result: job.result });
 });
 
 const PORT = process.env.PORT || 8787;

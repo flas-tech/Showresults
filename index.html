@@ -3,18 +3,35 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>HorseShowing Placings + Points</title>
+  <title>HorseShowing Placings + Points (Live Log)</title>
   <style>
     body { font-family: -apple-system, system-ui, Arial; margin: 24px; }
     input, button { font-size: 16px; padding: 10px 12px; }
     button { cursor: pointer; }
     .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
-    .card { border: 1px solid #ddd; border-radius: 12px; padding: 14px; margin: 12px 0; }
+    .grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
+    @media (min-width: 1000px) { .grid { grid-template-columns: 1.1fr 0.9fr; } }
+    .card { border: 1px solid #ddd; border-radius: 12px; padding: 14px; }
+    .small { color: #555; font-size: 13px; }
     table { border-collapse: collapse; width: 100%; }
     th, td { border-bottom: 1px solid #eee; padding: 8px; text-align: left; vertical-align: top; }
     th { position: sticky; top: 0; background: #fff; }
-    .small { color: #555; font-size: 13px; }
-    pre { background: #f6f6f6; padding: 12px; overflow: auto; border-radius: 10px; }
+    #logBox {
+      height: 360px;
+      overflow: auto;
+      background: #0b0b0b;
+      color: #e8e8e8;
+      padding: 12px;
+      border-radius: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      font-size: 12px;
+      line-height: 1.35;
+      white-space: pre-wrap;
+    }
+    .pill { display:inline-block; padding:4px 10px; border-radius:999px; background:#f3f3f3; font-size: 12px; }
+    .ok { background:#e8fff1; }
+    .warn { background:#fff6e5; }
+    .bad { background:#ffeaea; }
   </style>
 </head>
 <body>
@@ -25,42 +42,124 @@
       Show ID:
       <input id="showId" type="number" value="13374" min="1" />
     </label>
-    <button id="go">Fetch</button>
+    <button id="go">Run</button>
+    <span id="statusPill" class="pill">idle</span>
   </div>
 
-  <div id="out"></div>
+  <div class="grid" style="margin-top:16px;">
+    <div class="card">
+      <h2 style="margin:0 0 8px 0;">Results</h2>
+      <div id="results"></div>
+    </div>
+
+    <div class="card">
+      <h2 style="margin:0 0 8px 0;">Live Log</h2>
+      <div class="small">You’ll see each step (fetch show page, find PDFs, parse rows, etc.).</div>
+      <div id="logBox"></div>
+    </div>
+  </div>
 
   <script>
-    const out = document.getElementById("out");
+    const apiBase = "http://localhost:8787";
+    const $ = (id) => document.getElementById(id);
+
+    function setStatus(text, kind) {
+      const pill = $("statusPill");
+      pill.textContent = text;
+      pill.className = "pill " + (kind || "");
+    }
+
+    function appendLog(line) {
+      const box = $("logBox");
+      box.textContent += (box.textContent ? "\n" : "") + line;
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function clearUI() {
+      $("results").innerHTML = "";
+      $("logBox").textContent = "";
+      setStatus("starting...", "warn");
+    }
 
     async function run() {
-      out.innerHTML = "Loading...";
-      const showId = document.getElementById("showId").value.trim();
-      const resp = await fetch(`http://localhost:8787/api/show/${encodeURIComponent(showId)}/placings`);
-      const data = await resp.json();
+      clearUI();
 
-      if (!resp.ok) {
-        out.innerHTML = `<pre>${JSON.stringify(data, null, 2)}</pre>`;
+      const showId = $("showId").value.trim();
+
+      // Create job
+      appendLog("Creating job...");
+      const jobResp = await fetch(`${apiBase}/api/jobs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ showId })
+      });
+
+      const jobData = await jobResp.json();
+      if (!jobResp.ok) {
+        setStatus("error", "bad");
+        appendLog(JSON.stringify(jobData, null, 2));
         return;
       }
 
-      out.innerHTML = `
+      const jobId = jobData.jobId;
+      appendLog(`Job created: ${jobId}`);
+      setStatus("running", "warn");
+
+      // Listen to logs via SSE
+      const es = new EventSource(`${apiBase}/api/jobs/${encodeURIComponent(jobId)}/events`);
+
+      let done = false;
+
+      es.addEventListener("status", (e) => {
+        const status = JSON.parse(e.data);
+        if (status === "running") setStatus("running", "warn");
+        if (status === "done") setStatus("done", "ok");
+        if (status === "error") setStatus("error", "bad");
+      });
+
+      es.addEventListener("log", (e) => {
+        const line = JSON.parse(e.data);
+        appendLog(line);
+      });
+
+      es.addEventListener("done", async () => {
+        if (done) return;
+        done = true;
+        es.close();
+
+        // Fetch final result
+        const r = await fetch(`${apiBase}/api/jobs/${encodeURIComponent(jobId)}`);
+        const data = await r.json();
+
+        if (data.status !== "done" || !data.result) {
+          setStatus("error", "bad");
+          appendLog("No result payload.");
+          return;
+        }
+
+        renderResults(data.result);
+      });
+    }
+
+    function renderResults(payload) {
+      const root = $("results");
+
+      root.innerHTML = `
         <div class="small">
           Show URL:
-          <a href="${data.showUrl}" target="_blank" rel="noreferrer">${data.showUrl}</a>
+          <a href="${payload.showUrl}" target="_blank" rel="noreferrer">${payload.showUrl}</a>
         </div>
         <div class="small">
-          Files found: ${data.resultFilesFound} | Files parsed: ${data.resultFilesParsed}
+          Files found: ${payload.resultFilesFound} | Files parsed: ${payload.resultFilesParsed}
         </div>
       `;
 
-      if (!data.results.length) {
-        out.innerHTML += `<p>No parsable result PDFs found for that show ID (or PDF format didn’t match the parser).</p>`;
-        out.innerHTML += `<pre>${JSON.stringify(data, null, 2)}</pre>`;
+      if (!payload.results || !payload.results.length) {
+        root.innerHTML += `<p>No parsable result PDFs found (or the PDF layout didn’t match the parser).</p>`;
         return;
       }
 
-      for (const r of data.results) {
+      for (const r of payload.results) {
         const rows = r.placings.map(p => `
           <tr>
             <td>${p.place}</td>
@@ -71,13 +170,16 @@
           </tr>
         `).join("");
 
-        out.innerHTML += `
-          <div class="card">
-            <div><b>${r.title}</b></div>
-            <div class="small">
-              PDF:
-              <a href="${r.pdfUrl}" target="_blank" rel="noreferrer">${r.pdfUrl}</a>
-            </div>
+        const card = document.createElement("div");
+        card.className = "card";
+        card.style.marginTop = "12px";
+        card.innerHTML = `
+          <div><b>${r.title}</b></div>
+          <div class="small">
+            PDF:
+            <a href="${r.pdfUrl}" target="_blank" rel="noreferrer">${r.pdfUrl}</a>
+          </div>
+          <div style="overflow:auto; margin-top: 8px;">
             <table>
               <thead>
                 <tr>
@@ -88,11 +190,11 @@
             </table>
           </div>
         `;
+        root.appendChild(card);
       }
     }
 
-    document.getElementById("go").addEventListener("click", run);
-    run();
+    $("go").addEventListener("click", run);
   </script>
 </body>
 </html>
