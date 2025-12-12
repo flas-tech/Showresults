@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>HorseShowing Placings + Points</title>
+  <style>
+    body { font-family: -apple-system, system-ui, Arial; margin: 24px; }
+    input, button { font-size: 16px; padding: 10px 12px; }
+    button { cursor: pointer; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+    .card { border: 1px solid #ddd; border-radius: 12px; padding: 14px; margin: 12px 0; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border-bottom: 1px solid #eee; padding: 8px; text-align: left; vertical-align: top; }
+    th { position: sticky; top: 0; background: #fff; }
+    .small { color: #555; font-size: 13px; }
+    pre { background: #f6f6f6; padding: 12px; overflow: auto; border-radius: 10px; }
+  </style>
+</head>
+<body>
+  <h1>Placings + Points (Horse / Rider / Owner)</h1>
+
+  <div class="row">
+    <label>
+      Show ID:
+      <input id="showId" type="number" value="13374" min="1" />
+    </label>
+    <button id="go">Fetch</button>
+  </div>
+
+  <div id="out"></div>
+
+  <script>
+    const out = document.getElementById("out");
+
+    async function run() {
+      out.innerHTML = "Loading...";
+      const showId = document.getElementById("showId").value.trim();
+      const resp = await fetch(`http://localhost:8787/api/show/${encodeURIComponent(showId)}/placings`);
+      const data = await resp.json();
+
+      if (!resp.ok) {
+        out.innerHTML = `<pre>${JSON.stringify(data, null, 2)}</pre>`;
+        return;
+      }
+
+      out.innerHTML = `
+        <div class="small">
+          Show URL:
+          <a href="${data.showUrl}" target="_blank" rel="noreferrer">${data.showUrl}</a>
+        </div>
+        <div class="small">
+          Files found: ${data.resultFilesFound} | Files parsed: ${data.resultFilesParsed}
+        </div>
+      `;
+
+      if (!data.results.length) {
+        out.innerHTML += `<p>No parsable result PDFs found for that show ID (or PDF format didn’t match the parser).</p>`;
+        out.innerHTML += `<pre>${JSON.stringify(data, null, 2)}</pre>`;
+        return;
+      }
+
+      for (const r of data.results) {
+        const rows = r.placings.map(p => `
+          <tr>
+            <td>${p.place}</td>
+            <td>${p.points}</td>
+            <td>${p.horseName}</td>
+            <td>${p.riderName}</td>
+            <td>${p.ownerName}</td>
+          </tr>
+        `).join("");
+
+        out.innerHTML += `
+          <div class="card">
+            <div><b>${r.title}</b></div>
+            <div class="small">
+              PDF:
+              <a href="${r.pdfUrl}" target="_blank" rel="noreferrer">${r.pdfUrl}</a>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th>Place</th><th>Points</th><th>Horse</th><th>Rider</th><th>Owner</th>
+                </tr>
+              </thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        `;
+      }
+    }
+
+    document.getElementById("go").addEventListener("click", run);
+    run();
+  </script>
+</body>
+</html>

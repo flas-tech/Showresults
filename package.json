@@ -1,0 +1,16 @@
+{
+  "name": "horseshowing-placings-points",
+  "type": "module",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "axios": "^1.7.7",
+    "cheerio": "^1.0.0",
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "pdf-parse": "^1.1.1"
+  }
+}
